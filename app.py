@@ -144,13 +144,76 @@ def _to_rgb(color) -> tuple[float, float, float]:
         r, g, b = (c / 255 if c > 1 else float(c) for c in color[:3])
     else:
         return (0.0, 0.0, 0.0)
-
-    # If the original text was white/near-white it was meant for a coloured
-    # background that we've now replaced with white — default to black so
-    # the translated text is still readable.
-    if r + g + b > 2.5:
-        return (0.0, 0.0, 0.0)
     return (r, g, b)
+
+
+def _sample_bg(pix: fitz.Pixmap, rect: fitz.Rect) -> tuple[float, float, float]:
+    """
+    Detect background colour behind a text line by sampling pixels just
+    above and below the bounding box from a pre-rendered page pixmap.
+    Using neighbours rather than the rect itself avoids sampling text pixels.
+    """
+    pw, ph = pix.width, pix.height
+    margin = 5  # px rows to sample above/below
+
+    x0 = max(0, int(rect.x0))
+    x1 = min(pw - 1, int(rect.x1))
+    step = max(1, (x1 - x0) // 10)   # ~10 sample columns across width
+
+    rows_above = range(max(0, int(rect.y0) - margin), max(0, int(rect.y0)))
+    rows_below = range(min(ph, int(rect.y1) + 1), min(ph, int(rect.y1) + margin + 1))
+
+    samples: list[tuple[float, float, float]] = []
+    for y in list(rows_above) + list(rows_below):
+        for x in range(x0, x1 + 1, step):
+            try:
+                px = pix.pixel(x, y)
+                samples.append((px[0] / 255, px[1] / 255, px[2] / 255))
+            except Exception:
+                pass
+
+    # Fallback: corners of the rect itself (less reliable but better than nothing)
+    if not samples:
+        for x in [x0, x1]:
+            for y in [max(0, int(rect.y0)), min(ph - 1, int(rect.y1))]:
+                try:
+                    px = pix.pixel(x, y)
+                    samples.append((px[0] / 255, px[1] / 255, px[2] / 255))
+                except Exception:
+                    pass
+
+    if not samples:
+        return (1.0, 1.0, 1.0)
+
+    # Median per channel — robust against stray text-coloured pixels
+    mid = len(samples) // 2
+    r = sorted(s[0] for s in samples)[mid]
+    g = sorted(s[1] for s in samples)[mid]
+    b = sorted(s[2] for s in samples)[mid]
+    return (r, g, b)
+
+
+def _lum(c: tuple[float, float, float]) -> float:
+    return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+
+
+def _readable_color(
+    text_rgb: tuple[float, float, float],
+    bg_rgb: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """
+    Ensure the text colour contrasts with the detected background.
+    Dark background → force light text; light background → force dark text,
+    but only when the original colour would be unreadable (same luminance zone).
+    """
+    bg_l = _lum(bg_rgb)
+    tx_l = _lum(text_rgb)
+
+    if bg_l >= 0.5 and tx_l >= 0.65:   # light bg, light text → use black
+        return (0.0, 0.0, 0.0)
+    if bg_l < 0.5 and tx_l <= 0.35:    # dark bg, dark text → use white
+        return (1.0, 1.0, 1.0)
+    return text_rgb
 
 
 # =============================================================================
@@ -255,26 +318,8 @@ def translate_pdf(
     total = len(doc)
     log(f"Pages: {total}")
 
-    # Build font cache once — fitz.Font objects are reusable across pages
-    _seen_fontfiles: set[str | None] = set()
+    # Font objects are reusable across pages; build lazily per unique file path
     font_cache: dict[str | None, fitz.Font] = {}
-    # Pre-scan to collect all unique fontfiles (one pass through pages)
-    for pi in range(total):
-        pg = doc[pi]
-        for blk in pg.get_text("dict", flags=0).get("blocks", []):
-            if blk.get("type") != 0:
-                continue
-            for ln in blk.get("lines", []):
-                for sp in ln.get("spans", []):
-                    if sp.get("text", "").strip():
-                        ib, ii = _span_flags(sp.get("flags", 0))
-                        ff = _resolve_fonts(target_lang, ib, ii)
-                        _seen_fontfiles.add(ff)
-    for ff in _seen_fontfiles:
-        try:
-            font_cache[ff] = fitz.Font(fontfile=ff) if ff else fitz.Font("helv")
-        except Exception:
-            font_cache[ff] = fitz.Font("helv")
 
     for page_idx in range(total):
         if stopped():
@@ -286,6 +331,11 @@ def translate_pdf(
         if progress_callback:
             progress_callback(page_idx + 1, total)
         log(f"Page {page_idx + 1}/{total}")
+
+        # Render page to pixmap once — used for background colour sampling.
+        # 72 DPI (Matrix 1,1) gives 1 px per PDF point, which is fast and
+        # precise enough for colour detection.
+        page_pix = page.get_pixmap(matrix=fitz.Matrix(1, 1), colorspace=fitz.csRGB, alpha=False)
 
         text_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
         blocks = text_dict.get("blocks", [])
@@ -326,17 +376,23 @@ def translate_pdf(
                     log(f"  Translation error: {exc}")
                     translated = line_text
 
+                line_rect = fitz.Rect(line["bbox"])
+                bg = _sample_bg(page_pix, line_rect)
+
                 redact_items.append({
-                    "rect": fitz.Rect(line["bbox"]),
+                    "rect": line_rect,
                     "text": translated,
                     "size": size,
-                    "color": color,
+                    "color": _readable_color(color, bg),
                     "fontfile": fontfile,
+                    "bg": bg,
                 })
 
         # --- Pass 1: redact (erase) all original text ---
+        # Fill each line with its detected background colour so coloured
+        # section headers and highlighted areas stay visually correct.
         for item in redact_items:
-            page.add_redact_annot(item["rect"], fill=(1, 1, 1))
+            page.add_redact_annot(item["rect"], fill=item["bg"])
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
 
         # --- Pass 2: insert translated text via TextWriter (full Unicode) ---
